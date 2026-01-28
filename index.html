@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>Confidence</title>
+
+<style>
+html, body {
+  margin: 0;
+  padding: 0;
+  background: #05070a;
+  color: #cfd6dd;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  overflow: hidden;
+}
+
+#log {
+  position: fixed;
+  inset: 0;
+  padding: 16px;
+  font-size: 11px;
+  line-height: 1.35;
+  opacity: 0.35;
+  white-space: pre-wrap;
+  pointer-events: none;
+}
+
+#center {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+#circle {
+  width: 220px;
+  height: 220px;
+  border-radius: 50%;
+  border: 3px solid #2a2f36;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 48px;
+  font-weight: 600;
+  color: #8fd3ff;
+  backdrop-filter: blur(2px);
+  cursor: pointer;
+}
+</style>
+</head>
+<body>
+
+<div id="log"></div>
+<div id="center">
+  <div id="circle">0%</div>
+</div>
+
+<script>
+/* ================= STATE ================= */
+
+let confidence = 0;
+let entropy = 0;
+let samples = 0;
+let lastEvent = performance.now();
+let motionEnabled = false;
+
+const logEl = document.getElementById("log");
+const circle = document.getElementById("circle");
+
+/* ================= LOGGING ================= */
+
+function log(msg) {
+  logEl.textContent =
+    `${new Date().toISOString()}  ${msg}\n` + logEl.textContent;
+  logEl.textContent = logEl.textContent.slice(0, 7000);
+}
+
+/* ================= INDEXED DB ================= */
+
+let db;
+const openDB = indexedDB.open("confidence_profile", 1);
+openDB.onupgradeneeded = e => {
+  db = e.target.result;
+  db.createObjectStore("stats");
+};
+openDB.onsuccess = e => {
+  db = e.target.result;
+  log("IndexedDB ready");
+};
+
+function saveConfidence(val) {
+  if (!db) return;
+  const tx = db.transaction("stats", "readwrite");
+  tx.objectStore("stats").put(val, "confidence");
+}
+
+function loadConfidence() {
+  if (!db) return;
+  const tx = db.transaction("stats", "readonly");
+  const req = tx.objectStore("stats").get("confidence");
+  req.onsuccess = () => {
+    if (req.result) confidence = req.result;
+  };
+}
+
+/* ================= SIGNALS ================= */
+
+// Touch + timing
+document.addEventListener("touchstart", e => {
+  const now = performance.now();
+  const dt = now - lastEvent;
+  lastEvent = now;
+
+  entropy += Math.min(dt / 400, 1) * e.touches.length;
+  samples++;
+
+  log(`touchstart touches=${e.touches.length} dt=${dt.toFixed(1)}ms`);
+}, { passive: true });
+
+document.addEventListener("touchmove", () => {
+  entropy += 0.3;
+  samples++;
+  log("touchmove");
+}, { passive: true });
+
+// Scroll
+let lastScroll = window.scrollY;
+window.addEventListener("scroll", () => {
+  const dy = Math.abs(window.scrollY - lastScroll);
+  lastScroll = window.scrollY;
+  entropy += Math.min(dy / 200, 1);
+  samples++;
+  log(`scroll dy=${dy.toFixed(1)}`);
+}, { passive: true });
+
+// Focus continuity
+window.addEventListener("focus", () => { entropy += 0.5; samples++; log("focus"); });
+window.addEventListener("blur", () => { entropy -= 0.5; samples++; log("blur"); });
+
+// RAF jitter
+setInterval(() => {
+  const t0 = performance.now();
+  requestAnimationFrame(() => {
+    const j = performance.now() - t0;
+    entropy += Math.min(j / 16, 1);
+    samples++;
+    log(`raf_jitter=${j.toFixed(2)}ms`);
+  });
+}, 1200);
+
+/* ================= DEVICEMOTION ================= */
+
+async function enableMotion() {
+  if (
+    typeof DeviceMotionEvent !== "undefined" &&
+    typeof DeviceMotionEvent.requestPermission === "function"
+  ) {
+    const res = await DeviceMotionEvent.requestPermission();
+    if (res !== "granted") return;
+  }
+
+  window.addEventListener("devicemotion", e => {
+    const a = e.accelerationIncludingGravity;
+    if (!a) return;
+    const mag = Math.sqrt(a.x*a.x + a.y*a.y + a.z*a.z);
+    entropy += Math.min(mag / 20, 1);
+    samples++;
+    log(`motion mag=${mag.toFixed(2)}`);
+  });
+
+  motionEnabled = true;
+  log("DeviceMotion enabled");
+}
+
+/* ================= CONFIDENCE ENGINE ================= */
+
+function update() {
+  const idle = performance.now() - lastEvent;
+  if (idle > 2000) confidence -= 0.2;
+
+  if (samples > 0) {
+    confidence += (entropy / samples) * 1.3;
+  }
+
+  confidence = Math.max(0, Math.min(100, confidence));
+  saveConfidence(confidence);
+
+  circle.textContent = Math.round(confidence) + "%";
+  circle.style.color =
+    confidence > 95 ? "#4cff9a" :
+    confidence > 75 ? "#8fd3ff" :
+    confidence > 50 ? "#ffd36a" :
+    "#ff7a7a";
+
+  entropy = 0;
+  samples = 0;
+}
+
+setInterval(update, 1000);
+
+/* ================= FACE ID (WebAuthn) ================= */
+
+async function faceID() {
+  try {
+    await navigator.credentials.get({
+      publicKey: {
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        timeout: 60000,
+        userVerification: "required",
+        allowCredentials: []
+      }
+    });
+    log("FaceID success");
+    confidence = Math.min(100, confidence + 10);
+  } catch {
+    log("FaceID failed");
+    confidence -= 5;
+  }
+}
+
+/* ================= UI ================= */
+
+circle.addEventListener("click", async () => {
+  if (!motionEnabled) await enableMotion();
+  await faceID();
+});
+
+/* ================= BOOT ================= */
+
+log("boot");
+log("signals: touch, scroll, timing, motion, focus");
+loadConfidence();
+</script>
+
+</body>
+</html>
