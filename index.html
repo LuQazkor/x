@@ -18,10 +18,10 @@ html, body {
 #log {
   position: fixed;
   inset: 0;
-  padding: 16px;
+  padding: 14px;
   font-size: 11px;
   line-height: 1.35;
-  opacity: 0.35;
+  opacity: 0.28;
   white-space: pre-wrap;
   pointer-events: none;
 }
@@ -47,9 +47,11 @@ html, body {
   color: #8fd3ff;
   backdrop-filter: blur(2px);
   cursor: pointer;
+  user-select: none;
 }
 </style>
 </head>
+
 <body>
 
 <div id="log"></div>
@@ -58,36 +60,46 @@ html, body {
 </div>
 
 <script>
-/* ================= STATE ================= */
+/* ======================================================
+   CORE STATE
+====================================================== */
 
 let confidence = 0;
 let entropy = 0;
 let samples = 0;
 let lastEvent = performance.now();
+let lastTick = performance.now();
 let motionEnabled = false;
 
 const logEl = document.getElementById("log");
 const circle = document.getElementById("circle");
 
-/* ================= LOGGING ================= */
+/* ======================================================
+   LOGGING (RING BUFFER)
+====================================================== */
 
 function log(msg) {
   logEl.textContent =
     `${new Date().toISOString()}  ${msg}\n` + logEl.textContent;
-  logEl.textContent = logEl.textContent.slice(0, 7000);
+  logEl.textContent = logEl.textContent.slice(0, 6000);
 }
 
-/* ================= INDEXED DB ================= */
+/* ======================================================
+   STORAGE
+====================================================== */
 
 let db;
 const openDB = indexedDB.open("confidence_profile", 1);
+
 openDB.onupgradeneeded = e => {
   db = e.target.result;
   db.createObjectStore("stats");
 };
+
 openDB.onsuccess = e => {
   db = e.target.result;
   log("IndexedDB ready");
+  loadConfidence();
 };
 
 function saveConfidence(val) {
@@ -101,56 +113,60 @@ function loadConfidence() {
   const tx = db.transaction("stats", "readonly");
   const req = tx.objectStore("stats").get("confidence");
   req.onsuccess = () => {
-    if (req.result) confidence = req.result;
+    if (typeof req.result === "number") {
+      confidence = req.result;
+      render();
+    }
   };
 }
 
-/* ================= SIGNALS ================= */
+/* ======================================================
+   FOREGROUND ENTROPY SIGNALS
+====================================================== */
 
-// Touch + timing
+// Touch cadence + timing
 document.addEventListener("touchstart", e => {
   const now = performance.now();
   const dt = now - lastEvent;
   lastEvent = now;
 
-  entropy += Math.min(dt / 400, 1) * e.touches.length;
+  entropy += Math.min(dt / 500, 1) * e.touches.length;
   samples++;
 
-  log(`touchstart touches=${e.touches.length} dt=${dt.toFixed(1)}ms`);
+  log(`touch touches=${e.touches.length} dt=${dt.toFixed(0)}ms`);
 }, { passive: true });
 
 document.addEventListener("touchmove", () => {
-  entropy += 0.3;
+  entropy += 0.25;
   samples++;
-  log("touchmove");
-}, { passive: true });
-
-// Scroll
-let lastScroll = window.scrollY;
-window.addEventListener("scroll", () => {
-  const dy = Math.abs(window.scrollY - lastScroll);
-  lastScroll = window.scrollY;
-  entropy += Math.min(dy / 200, 1);
-  samples++;
-  log(`scroll dy=${dy.toFixed(1)}`);
 }, { passive: true });
 
 // Focus continuity
-window.addEventListener("focus", () => { entropy += 0.5; samples++; log("focus"); });
-window.addEventListener("blur", () => { entropy -= 0.5; samples++; log("blur"); });
+window.addEventListener("focus", () => {
+  entropy += 0.6;
+  samples++;
+  log("focus");
+});
 
-// RAF jitter
+window.addEventListener("blur", () => {
+  entropy -= 0.4;
+  samples++;
+  log("blur");
+});
+
+// RAF jitter (human timing fingerprint)
 setInterval(() => {
   const t0 = performance.now();
   requestAnimationFrame(() => {
     const j = performance.now() - t0;
-    entropy += Math.min(j / 16, 1);
+    entropy += Math.min(j / 18, 1);
     samples++;
-    log(`raf_jitter=${j.toFixed(2)}ms`);
   });
-}, 1200);
+}, 1400);
 
-/* ================= DEVICEMOTION ================= */
+/* ======================================================
+   DEVICEMOTION (FOREGROUND ONLY)
+====================================================== */
 
 async function enableMotion() {
   if (
@@ -165,73 +181,119 @@ async function enableMotion() {
     const a = e.accelerationIncludingGravity;
     if (!a) return;
     const mag = Math.sqrt(a.x*a.x + a.y*a.y + a.z*a.z);
-    entropy += Math.min(mag / 20, 1);
+    entropy += Math.min(mag / 18, 1);
     samples++;
-    log(`motion mag=${mag.toFixed(2)}`);
   });
 
   motionEnabled = true;
   log("DeviceMotion enabled");
 }
 
-/* ================= CONFIDENCE ENGINE ================= */
+/* ======================================================
+   NATIVE SIGNAL BRIDGE (ANDROID / IOS)
+====================================================== */
+
+window.__nativeSignal = function (payload) {
+  if (!payload || !payload.type) return;
+
+  log(`native ${payload.type}`);
+
+  switch (payload.type) {
+    case "pedometer":
+      entropy += 0.4;
+      samples++;
+      break;
+
+    case "activity":
+      entropy += payload.kind === "stationary" ? 0.1 : 0.5;
+      samples++;
+      break;
+
+    case "biometric":
+    case "faceid":
+      confidence = Math.min(100, confidence + 12);
+      break;
+  }
+};
+
+/* ======================================================
+   CONFIDENCE ENGINE
+====================================================== */
 
 function update() {
-  const idle = performance.now() - lastEvent;
-  if (idle > 2000) confidence -= 0.2;
+  const now = performance.now();
+  const idle = now - lastEvent;
 
+  // Natural decay when idle
+  if (idle > 2500) {
+    confidence -= Math.min((idle - 2500) / 6000, 0.6);
+  }
+
+  // Entropy contribution
   if (samples > 0) {
-    confidence += (entropy / samples) * 1.3;
+    confidence += (entropy / samples) * 1.1;
   }
 
   confidence = Math.max(0, Math.min(100, confidence));
-  saveConfidence(confidence);
 
+  entropy = 0;
+  samples = 0;
+  lastTick = now;
+
+  saveConfidence(confidence);
+  render();
+}
+
+function render() {
   circle.textContent = Math.round(confidence) + "%";
+
   circle.style.color =
     confidence > 95 ? "#4cff9a" :
     confidence > 75 ? "#8fd3ff" :
     confidence > 50 ? "#ffd36a" :
     "#ff7a7a";
-
-  entropy = 0;
-  samples = 0;
 }
 
 setInterval(update, 1000);
 
-/* ================= FACE ID (WebAuthn) ================= */
+/* ======================================================
+   BIOMETRIC (WEB FALLBACK)
+====================================================== */
 
-async function faceID() {
+async function webBiometric() {
   try {
     await navigator.credentials.get({
       publicKey: {
         challenge: crypto.getRandomValues(new Uint8Array(32)),
-        timeout: 60000,
+        timeout: 30000,
         userVerification: "required",
         allowCredentials: []
       }
     });
-    log("FaceID success");
-    confidence = Math.min(100, confidence + 10);
+    confidence = Math.min(100, confidence + 8);
+    log("WebAuthn success");
   } catch {
-    log("FaceID failed");
-    confidence -= 5;
+    confidence -= 4;
+    log("WebAuthn failed");
   }
 }
 
-/* ================= UI ================= */
+/* ======================================================
+   UI
+====================================================== */
 
 circle.addEventListener("click", async () => {
   if (!motionEnabled) await enableMotion();
-  await faceID();
+  await webBiometric();
 });
 
-/* ================= BOOT ================= */
+/* ======================================================
+   BOOT
+====================================================== */
 
 log("boot");
-log("signals: touch, scroll, timing, motion, focus");
-loadConfidence();
+log("foreground entropy + native continuity ready");
+render();
 </script>
 
 </body>
